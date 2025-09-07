@@ -1,0 +1,182 @@
+version: '3.8'
+
+services:
+  # MongoDB Database
+  mongo:
+    image: mongo:7.0
+    container_name: breathewise-mongo
+    restart: unless-stopped
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+    environment:
+      MONGO_INITDB_DATABASE: breathewise
+    volumes:
+      - mongo_data:/data/db
+      - ./data:/app/data
+    networks:
+      - breathewise-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ML Service (Python + FastAPI)
+  ml-service:
+    build:
+      context: ../ml-service
+      dockerfile: Dockerfile
+    container_name: breathewise-ml
+    restart: unless-stopped
+    ports:
+      - "${ML_SERVICE_PORT:-8000}:8000"
+    environment:
+      - PYTHON_ENV=${PYTHON_ENV:-development}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - MODEL_REGISTRY_PATH=${MODEL_REGISTRY_PATH:-./model_registry}
+      - DATA_RAW_PATH=${DATA_RAW_PATH:-./data/raw}
+      - DATA_INTERIM_PATH=${DATA_INTERIM_PATH:-./data/interim}
+      - DATA_PROCESSED_PATH=${DATA_PROCESSED_PATH:-./data/processed}
+    volumes:
+      - ../ml-service:/app
+      - ../data:/app/data
+      - ../model_registry:/app/model_registry
+      - ml_cache:/app/.cache
+    networks:
+      - breathewise-network
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    command: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Backend API (Node.js + Express)
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: breathewise-backend
+    restart: unless-stopped
+    ports:
+      - "${BACKEND_PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=${NODE_ENV:-development}
+      - MONGO_URI=${MONGO_URI:-mongodb://mongo:27017/breathewise}
+      - JWT_SECRET=${JWT_SECRET:-your-super-secret-jwt-key}
+      - ML_SERVICE_URL=http://ml-service:8000
+      - OPENAQ_BASE=${OPENAQ_BASE:-https://api.openaq.org/v2}
+      - OPENWEATHER_BASE=${OPENWEATHER_BASE:-https://api.openweathermap.org/data/2.5}
+      - OPENWEATHER_API_KEY=${OPENWEATHER_API_KEY}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173}
+      - RATE_LIMIT_WINDOW_MS=${RATE_LIMIT_WINDOW_MS:-900000}
+      - RATE_LIMIT_MAX_REQUESTS=${RATE_LIMIT_MAX_REQUESTS:-100}
+    volumes:
+      - ../backend:/app
+      - /app/node_modules
+    networks:
+      - breathewise-network
+    depends_on:
+      mongo:
+        condition: service_healthy
+      ml-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Frontend (React + Vite)
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: breathewise-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    environment:
+      - VITE_API_URL=http://localhost:3000
+      - VITE_ML_SERVICE_URL=http://localhost:8000
+    volumes:
+      - ../frontend:/app
+      - /app/node_modules
+    networks:
+      - breathewise-network
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5173"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Data Pipeline Cron Job
+  data-pipeline:
+    build:
+      context: ../ml-service
+      dockerfile: Dockerfile
+    container_name: breathewise-pipeline
+    restart: "no"
+    environment:
+      - PYTHON_ENV=${PYTHON_ENV:-development}
+      - OPENAQ_BASE=${OPENAQ_BASE:-https://api.openaq.org/v2}
+      - OPENWEATHER_BASE=${OPENWEATHER_BASE:-https://api.openweathermap.org/data/2.5}
+      - OPENWEATHER_API_KEY=${OPENWEATHER_API_KEY}
+      - DEFAULT_CITY=${DEFAULT_CITY:-Delhi}
+      - DATA_RAW_PATH=${DATA_RAW_PATH:-./data/raw}
+      - DATA_INTERIM_PATH=${DATA_INTERIM_PATH:-./data/interim}
+      - DATA_PROCESSED_PATH=${DATA_PROCESSED_PATH:-./data/processed}
+    volumes:
+      - ../ml-service:/app
+      - ../data:/app/data
+      - ../model_registry:/app/model_registry
+    networks:
+      - breathewise-network
+    depends_on:
+      mongo:
+        condition: service_healthy
+    profiles:
+      - cron
+
+  # Model Training Cron Job
+  model-training:
+    build:
+      context: ../ml-service
+      dockerfile: Dockerfile
+    container_name: breathewise-training
+    restart: "no"
+    environment:
+      - PYTHON_ENV=${PYTHON_ENV:-production}
+      - MODEL_REGISTRY_PATH=${MODEL_REGISTRY_PATH:-./model_registry}
+      - DATA_PROCESSED_PATH=${DATA_PROCESSED_PATH:-./data/processed}
+      - DEFAULT_HORIZONS=${DEFAULT_HORIZONS:-6,12,24}
+      - DEFAULT_WINDOW=${DEFAULT_WINDOW:-72}
+      - DEFAULT_EPOCHS=${DEFAULT_EPOCHS:-50}
+      - DEFAULT_BATCH_SIZE=${DEFAULT_BATCH_SIZE:-64}
+      - DEFAULT_PATIENCE=${DEFAULT_PATIENCE:-7}
+    volumes:
+      - ../ml-service:/app
+      - ../data:/app/data
+      - ../model_registry:/app/model_registry
+    networks:
+      - breathewise-network
+    depends_on:
+      mongo:
+        condition: service_healthy
+    profiles:
+      - cron
+
+volumes:
+  mongo_data:
+    driver: local
+  ml_cache:
+    driver: local
+
+networks:
+  breathewise-network:
+    driver: bridge
